@@ -19,7 +19,7 @@ This project frames the 2027 F1 World Championship as a **sequential probabilist
 The simulation runs **100,000 vectorized full-season trajectories** using 3D array operations in R (`[Drivers × Races × Simulations]`), incorporating five core modeling components:
 
 ### 1. Exponentially Weighted Pace Estimation
-Under evolving technical regulations, full-season averages introduce lag bias. Clean green-flag lap times (excluding pit in/out laps, safety cars, and inaccurate telemetry via FastF1) are normalized per race (`100 = fastest car`) and aggregated using exponential decay ($\lambda = 0.12$), weighting late-2026 competitiveness ~3.5x higher than early-season rounds.
+Under evolving technical regulations, full-season averages introduce lag bias. Clean green-flag lap times (excluding pit in/out laps, safety cars, and inaccurate telemetry via FastF1) are normalized per race (`100 = fastest car`) and aggregated using exponential decay ($\lambda = 0.12$, corresponding to a ~5.8-race half-life / one quarterly upgrade cycle), weighting late-2026 competitiveness ~3.5x higher than early-season rounds.
 
 ### 2. Variance Decomposition (Constructor + Driver Effects)
 Teammates share chassis aerodynamics, power units, and pit-wall execution. Treating drivers as statistically independent underestimates systemic risk (e.g., double DNFs or track-specific car deficits). Race performance is decomposed into shared and individual shocks:
