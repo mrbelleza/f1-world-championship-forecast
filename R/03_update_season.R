@@ -1,8 +1,9 @@
 # ==============================================================================
 # 03_update_season.R
-# Inputs:  data/prior_grid_2027.parquet + resultados/telemetria realizados em 2027
-# Método:  Atualização Bayesiana sequencial (trava passado 1:t, recalibra futuro t+1:24)
-# Outputs: Atualiza output/historico_odds_2027.csv com a fotografia da rodada atual
+# Inputs:  data/prior_grid_2027.parquet + realized 2027 race results and telemetry
+# Method:  Sequential Bayesian updating (locks completed rounds 1:t, updates
+#          posterior pace and reliability distributions for remaining rounds t+1:24)
+# Outputs: Appends/updates round t snapshot in output/history_odds_2027.csv
 # ==============================================================================
 
 library(f1dataR)
@@ -12,9 +13,9 @@ library(purrr)
 library(arrow)
 
 # ------------------------------------------------------------------------------
-# PARÂMETRO OPERACIONAL: ALTERE APENAS ESTE NÚMERO APÓS CADA GP DE 2027
+# OPERATIONAL PARAMETER: UPDATE THIS VALUE AFTER EACH 2027 GRAND PRIX
 # ------------------------------------------------------------------------------
-round_atual <- 1 # <-- Ex: 1 após abertura, 2 após segundo GP, ..., 24 no encerramento
+current_round <- 1 # <-- Set to 1 after Round 1, 2 after Round 2, ..., 24 at season finale
 
 dir.create("f1_cache_2027", showWarnings = FALSE)
 change_cache("f1_cache_2027")
@@ -24,13 +25,13 @@ n_drivers  <- nrow(grid_prior)
 n_races    <- 24
 n_sims     <- 100000
 
-mapa_pilotos_2027 <- load_drivers(season = 2027) %>%
+drivers_map_2027 <- load_drivers(season = 2027) %>%
   select(driver_id, code)
 
 # ------------------------------------------------------------------------------
-# 1. INGESTÃO DOS RESULTADOS REAIS ACUMULADOS EM 2027 (1 ATÉ round_atual)
+# 1. INGEST REALIZED 2027 RESULTS (ROUNDS 1 THROUGH current_round)
 # ------------------------------------------------------------------------------
-res_gp_2027 <- map_dfr(seq_len(round_atual), function(r) {
+res_gp_2027 <- map_dfr(seq_len(current_round), function(r) {
   Sys.sleep(1)
   tryCatch({
     df <- load_results(season = 2027, round = r) %>%
@@ -40,11 +41,11 @@ res_gp_2027 <- map_dfr(seq_len(round_atual), function(r) {
   }, error = function(e) NULL)
 })
 
-sprint_races_2027  <- c(1, 3, 4, 7, 8, 10, 14, 21, 23, 24)
-sprints_realizadas <- intersect(sprint_races_2027, seq_len(round_atual))
+sprint_races_2027 <- c(1, 3, 4, 7, 8, 10, 14, 21, 23, 24)
+completed_sprints <- intersect(sprint_races_2027, seq_len(current_round))
 
-res_sprint_2027 <- if (length(sprints_realizadas) > 0) {
-  map_dfr(sprints_realizadas, function(r) {
+res_sprint_2027 <- if (length(completed_sprints) > 0) {
+  map_dfr(completed_sprints, function(r) {
     Sys.sleep(1)
     tryCatch({
       df <- load_sprint(season = 2027, round = r) %>%
@@ -57,41 +58,41 @@ res_sprint_2027 <- if (length(sprints_realizadas) > 0) {
   tibble(driver_id = character(), points = numeric())
 }
 
-reais_gp <- res_gp_2027 %>%
-  inner_join(mapa_pilotos_2027, by = "driver_id") %>%
+actual_gp <- res_gp_2027 %>%
+  inner_join(drivers_map_2027, by = "driver_id") %>%
   group_by(driver = code) %>%
   summarise(
-    pts_gp    = sum(as.numeric(points), na.rm = TRUE),
-    vitorias  = sum(as.character(position) == "1", na.rm = TRUE),
+    gp_pts    = sum(as.numeric(points), na.rm = TRUE),
+    wins      = sum(as.character(position) == "1", na.rm = TRUE),
     gps_2027  = n(),
     dnfs_2027 = sum(!grepl("^Finished$|^\\+\\d+ Lap|^Lapped$", status)),
     .groups   = "drop"
   )
 
-reais_sp <- if (nrow(res_sprint_2027) > 0) {
+actual_sp <- if (nrow(res_sprint_2027) > 0) {
   res_sprint_2027 %>%
-    inner_join(mapa_pilotos_2027, by = "driver_id") %>%
+    inner_join(drivers_map_2027, by = "driver_id") %>%
     group_by(driver = code) %>%
-    summarise(pts_sp = sum(as.numeric(points), na.rm = TRUE), .groups = "drop")
+    summarise(sp_pts = sum(as.numeric(points), na.rm = TRUE), .groups = "drop")
 } else {
-  tibble(driver = character(), pts_sp = numeric())
+  tibble(driver = character(), sp_pts = numeric())
 }
 
-acumulado_real <- grid_prior %>%
-  select(driver, team, given_name, family_name, pace_base, sd_base, taxa_dnf_prior) %>%
-  left_join(reais_gp, by = "driver") %>%
-  left_join(reais_sp, by = "driver") %>%
+actual_standings <- grid_prior %>%
+  select(driver, team, given_name, family_name, base_pace, base_sd, prior_dnf_rate) %>%
+  left_join(actual_gp, by = "driver") %>%
+  left_join(actual_sp, by = "driver") %>%
   mutate(
-    pts_atuais      = coalesce(pts_gp, 0) + coalesce(pts_sp, 0),
-    vitorias_atuais = coalesce(vitorias, 0),
-    gps_2027        = coalesce(gps_2027, 0),
-    dnfs_2027       = coalesce(dnfs_2027, 0)
+    current_pts  = coalesce(gp_pts, 0) + coalesce(sp_pts, 0),
+    current_wins = coalesce(wins, 0),
+    gps_2027     = coalesce(gps_2027, 0),
+    dnfs_2027    = coalesce(dnfs_2027, 0)
   )
 
 # ------------------------------------------------------------------------------
-# 2. ATUALIZAÇÃO BAYESIANA DE RITMO E CONFIABILIDADE COM EVIDÊNCIA DE 2027
+# 2. BAYESIAN UPDATING OF PACE & RELIABILITY WITH 2027 TELEMETRY
 # ------------------------------------------------------------------------------
-voltas_2027 <- map_dfr(seq_len(round_atual), function(r) {
+laps_2027 <- map_dfr(seq_len(current_round), function(r) {
   Sys.sleep(1.5)
   tryCatch({
     load_session_laps(season = 2027, round = r, session = "R") %>%
@@ -100,18 +101,18 @@ voltas_2027 <- map_dfr(seq_len(round_atual), function(r) {
   }, error = function(e) NULL)
 })
 
-pace_obs_2027 <- voltas_2027 %>%
+pace_obs_2027 <- laps_2027 %>%
   filter(
     track_status == "1", is_accurate == TRUE,
     is.na(pit_in_time), is.na(pit_out_time), !is.na(lap_time),
     driver %in% grid_prior$driver
   ) %>%
   group_by(round, driver) %>%
-  summarise(tempo_medio = mean(lap_time), tempo_sd = sd(lap_time), .groups = "drop") %>%
+  summarise(mean_lap = mean(lap_time), sd_lap = sd(lap_time), .groups = "drop") %>%
   group_by(round) %>%
   mutate(
-    pace_idx = 100 * (min(tempo_medio) / tempo_medio),
-    sd_idx   = 100 * (tempo_sd / tempo_medio)
+    pace_idx = 100 * (min(mean_lap) / mean_lap),
+    sd_idx   = 100 * (sd_lap / mean_lap)
   ) %>%
   group_by(driver) %>%
   summarise(
@@ -121,34 +122,34 @@ pace_obs_2027 <- voltas_2027 %>%
     .groups   = "drop"
   )
 
-# Combina Prior (peso equivalente a 6 corridas) + Evidência observada em 2027
-grid_posterior <- acumulado_real %>%
+# Combine pre-season prior (6-race equivalent weight) with observed 2027 evidence
+grid_posterior <- actual_standings %>%
   left_join(pace_obs_2027, by = "driver") %>%
   mutate(
-    n_obs          = coalesce(n_obs, 0),
-    peso_evidencia = n_obs / (n_obs + 6),
-    pace_post      = (1 - peso_evidencia) * pace_base + peso_evidencia * coalesce(pace_2027, pace_base),
-    sd_post        = (1 - peso_evidencia) * sd_base   + peso_evidencia * coalesce(sd_2027, sd_base),
-    dnf_post       = (taxa_dnf_prior * 10 + dnfs_2027) / (10 + gps_2027)
+    n_obs           = coalesce(n_obs, 0),
+    evidence_weight = n_obs / (n_obs + 6),
+    post_pace       = (1 - evidence_weight) * base_pace + evidence_weight * coalesce(pace_2027, base_pace),
+    post_sd         = (1 - evidence_weight) * base_sd   + evidence_weight * coalesce(sd_2027, base_sd),
+    post_dnf_rate   = (prior_dnf_rate * 10 + dnfs_2027) / (10 + gps_2027)
   )
 
 # ------------------------------------------------------------------------------
-# 3. SIMULAÇÃO DAS CORRIDAS RESTANTES ((round_atual + 1) ATÉ 24)
+# 3. SIMULATE REMAINING RACES ((current_round + 1) THROUGH 24)
 # ------------------------------------------------------------------------------
-races_rem <- n_races - round_atual
+races_rem <- n_races - current_round
 
 if (races_rem > 0) {
-  set.seed(2027 + round_atual)
+  set.seed(2027 + current_round)
   team_idx <- as.integer(factor(grid_posterior$team))
   n_teams  <- length(unique(team_idx))
   
-  # Incerteza de desenvolvimento decai linearmente conforme o campeonato avança
+  # Off-season development uncertainty decays linearly as real 2027 car pace is observed
   dev_sd     <- 0.25 * (races_rem / n_races)
   dev_shock  <- array(rnorm(n_teams * n_sims, 0, dev_sd), dim = c(n_teams, 1, n_sims))
-  dev_driver <- dev_shock[team_idx, rep(1, races_rem), , drop = FALSE] # drop = FALSE protege races_rem == 1
+  dev_driver <- dev_shock[team_idx, rep(1, races_rem), , drop = FALSE] # drop = FALSE guards races_rem == 1
   
   rho         <- 0.5
-  team_sd_vec <- as.numeric(tapply(grid_posterior$sd_post, team_idx, mean))
+  team_sd_vec <- as.numeric(tapply(grid_posterior$post_sd, team_idx, mean))
   
   team_shock <- array(
     rnorm(n_teams * races_rem * n_sims, 0, team_sd_vec * sqrt(rho)),
@@ -156,15 +157,15 @@ if (races_rem > 0) {
   )[team_idx, , , drop = FALSE]
   
   driver_shock <- array(
-    rnorm(n_drivers * races_rem * n_sims, 0, grid_posterior$sd_post * sqrt(1 - rho)),
+    rnorm(n_drivers * races_rem * n_sims, 0, grid_posterior$post_sd * sqrt(1 - rho)),
     dim = c(n_drivers, races_rem, n_sims)
   )
   
-  perf <- array(grid_posterior$pace_post, dim = c(n_drivers, races_rem, n_sims)) +
+  perf <- array(grid_posterior$post_pace, dim = c(n_drivers, races_rem, n_sims)) +
     dev_driver + team_shock + driver_shock
   
-  team_dnf_rate   <- as.numeric(tapply(grid_posterior$dnf_post, team_idx, mean)) * 0.20
-  driver_dnf_rate <- pmax(0, grid_posterior$dnf_post - team_dnf_rate[team_idx])
+  team_dnf_rate   <- as.numeric(tapply(grid_posterior$post_dnf_rate, team_idx, mean)) * 0.20
+  driver_dnf_rate <- pmax(0, grid_posterior$post_dnf_rate - team_dnf_rate[team_idx])
   
   is_team_dnf <- array(runif(n_teams * races_rem * n_sims) < team_dnf_rate,
                        dim = c(n_teams, races_rem, n_sims))[team_idx, , , drop = FALSE]
@@ -179,24 +180,24 @@ if (races_rem > 0) {
   gp_points_table <- c(25, 18, 15, 12, 10, 8, 6, 4, 2, 1, rep(0, n_drivers - 10))
   pts_mat         <- matrix(gp_points_table[ranks], nrow = n_drivers)
   
-  sprints_restantes <- sprint_races_2027[sprint_races_2027 > round_atual]
+  remaining_sprints <- sprint_races_2027[sprint_races_2027 > current_round]
   sprint_pts_table  <- c(8, 7, 6, 5, 4, 3, 2, 1, rep(0, n_drivers - 8))
   
-  for (r in sprints_restantes) {
+  for (r in remaining_sprints) {
     sp_team <- array(rnorm(n_teams * n_sims, 0, team_sd_vec * sqrt(rho) * 0.8),
                      dim = c(n_teams, n_sims))[team_idx, ]
-    sp_drv  <- matrix(rnorm(n_drivers * n_sims, 0, grid_posterior$sd_post * sqrt(1 - rho) * 0.8),
+    sp_drv  <- matrix(rnorm(n_drivers * n_sims, 0, grid_posterior$post_sd * sqrt(1 - rho) * 0.8),
                       nrow = n_drivers)
-    sp_perf <- matrix(grid_posterior$pace_post, nrow = n_drivers, ncol = n_sims) +
+    sp_perf <- matrix(grid_posterior$post_pace, nrow = n_drivers, ncol = n_sims) +
       dev_shock[team_idx, 1, ] + sp_team + sp_drv
     
-    sp_dnf <- matrix(runif(n_drivers * n_sims) < (grid_posterior$dnf_post * 0.5), nrow = n_drivers)
+    sp_dnf <- matrix(runif(n_drivers * n_sims) < (grid_posterior$post_dnf_rate * 0.5), nrow = n_drivers)
     sp_perf[sp_dnf] <- -Inf
     
     sp_ranks <- apply(-sp_perf, 2, rank, ties.method = "random")
     sp_pts   <- matrix(sprint_pts_table[sp_ranks], nrow = n_drivers)
     
-    idx_rel <- r - round_atual
+    idx_rel <- r - current_round
     cols_r  <- seq(idx_rel, races_rem * n_sims, by = races_rem)
     pts_mat[, cols_r] <- pts_mat[, cols_r] + sp_pts
   }
@@ -212,38 +213,38 @@ if (races_rem > 0) {
 }
 
 # ------------------------------------------------------------------------------
-# 4. CONSOLIDAÇÃO (REAL + FUTURO) E ATUALIZAÇÃO DO HISTÓRICO NO REPOSITÓRIO
+# 4. MERGE REALIZED + SIMULATED STANDINGS & UPDATE REPOSITORY HISTORY
 # ------------------------------------------------------------------------------
-total_pts  <- grid_posterior$pts_atuais + fut_pts
-total_wins <- grid_posterior$vitorias_atuais + fut_wins
+total_pts  <- grid_posterior$current_pts + fut_pts
+total_wins <- grid_posterior$current_wins + fut_wins
 
 tiebreak_score <- total_pts + (total_wins * 0.01)
 champions      <- max.col(t(tiebreak_score))
 
-tabela_rodada <- data.frame(
-  Round           = round_atual,
-  Piloto          = coalesce(paste(grid_posterior$given_name, grid_posterior$family_name), grid_posterior$driver),
-  Codigo          = grid_posterior$driver,
-  Equipe          = grid_posterior$team,
-  Pts_Reais       = grid_posterior$pts_atuais,
-  Pace_Atualizado = round(grid_posterior$pace_post, 2),
-  DNF_Pct         = round(grid_posterior$dnf_post * 100, 1),
-  Titulos_100k    = tabulate(champions, nbins = n_drivers),
-  Prob_Titulo_Pct = round(tabulate(champions, nbins = n_drivers) / n_sims * 100, 2),
-  Proj_Pts_Final  = round(rowMeans(total_pts), 1),
-  Media_Vitorias  = round(rowMeans(total_wins), 2)
+round_snapshot <- data.frame(
+  Round          = current_round,
+  Driver         = coalesce(paste(grid_posterior$given_name, grid_posterior$family_name), grid_posterior$driver),
+  Code           = grid_posterior$driver,
+  Constructor    = grid_posterior$team,
+  Actual_Pts     = grid_posterior$current_pts,
+  Updated_Pace   = round(grid_posterior$post_pace, 2),
+  DNF_Pct        = round(grid_posterior$post_dnf_rate * 100, 1),
+  Titles_100k    = tabulate(champions, nbins = n_drivers),
+  Title_Prob_Pct = round(tabulate(champions, nbins = n_drivers) / n_sims * 100, 2),
+  Proj_Final_Pts = round(rowMeans(total_pts), 1),
+  Avg_Wins       = round(rowMeans(total_wins), 2)
 ) %>%
-  arrange(desc(Titulos_100k), desc(Proj_Pts_Final))
+  arrange(desc(Titles_100k), desc(Proj_Final_Pts))
 
-print(tabela_rodada, row.names = FALSE)
+print(round_snapshot, row.names = FALSE)
 
-# Atualiza output/historico_odds_2027.csv substituindo a rodada caso você re-execute o script
+# Overwrite round snapshot if re-run for the same round, then append to history
 if (file.exists("output/historico_odds_2027.csv")) {
-  hist_anterior <- read.csv("output/historico_odds_2027.csv") %>%
-    filter(Round != round_atual)
-  hist_atualizado <- bind_rows(hist_anterior, tabela_rodada)
+  prev_history <- read.csv("output/historico_odds_2027.csv") %>%
+    filter(Round != current_round)
+  updated_history <- bind_rows(prev_history, round_snapshot)
 } else {
-  hist_atualizado <- tabela_rodada
+  updated_history <- round_snapshot
 }
 
-write.csv(hist_atualizado, "output/historico_odds_2027.csv", row.names = FALSE)
+write.csv(updated_history, "output/history_odds_2027.csv", row.names = FALSE)
